@@ -45,3 +45,9 @@
 "No excluded apps" = "没有排除的应用";
 "Window quitting applies to every app." = "关闭最后一个窗口时退出的规则适用于所有应用。";
 "Remove %@" = "移除 %@";
+
+"Menu Bar Apps" = "菜单栏应用";
+"Manually add apps that stay in the menu bar. Each rule uses the time since your last Mac input." = "手动添加常驻菜单栏的应用，并按整台 Mac 无操作的时长执行规则。";
+"No menu bar apps added" = "尚未添加菜单栏应用";
+"Whole Mac idle duration" = "整机空闲时长";
+"Mac idle: %@" = "整机空闲 %@";

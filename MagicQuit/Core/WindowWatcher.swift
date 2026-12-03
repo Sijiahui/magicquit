@@ -136,10 +136,11 @@ final class WindowWatcher {
             unwatch(pid)
             return
         }
+        guard app.activationPolicy == .regular else { return }
         let name = app.localizedName ?? "unknown"
         // The menu's Off action protects against both automatic quit mechanisms.
         if let key = app.bundleIdentifier ?? app.executableURL?.path,
-           settings.windowQuitExcluded.contains(key) || settings.idleQuitExcluded.contains(key) {
+           settings.windowQuitExcluded.contains(key) || (settings.menuBarRules[key]?.action ?? settings.idleAction(for: key)) == .off {
             log.debug("windowCheck \(name, privacy: .public): excluded")
             return
         }

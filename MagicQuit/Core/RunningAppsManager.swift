@@ -18,6 +18,16 @@ final class RunningAppsManager: ObservableObject {
     let settings: AppSettings
     let windowWatcher: WindowWatcher
 
+    private enum Timing: Equatable {
+        case perApp, wholeMac, menuBar
+    }
+
+    private struct IdleRule: Equatable {
+        let timing: Timing
+        let action: IdleAction
+        let minutes: Int
+    }
+
     private let startMonitoring: Bool
     private var sweepTimer: Timer?
     private var dueTimer: Timer?
@@ -26,8 +36,10 @@ final class RunningAppsManager: ObservableObject {
     private var suspension = IdleSuspension()
     private var perAppPauseStarted: Date?
     private var wholeMac = WholeMacIdleSession()
+    private var menuBarIdle = WholeMacIdleSession()
     private struct PendingTermination {
         let key: String?
+        let rule: IdleRule?
         var manual: Bool
         var mayRelaunch: Bool
     }
@@ -105,6 +117,13 @@ final class RunningAppsManager: ObservableObject {
         }
         if suspension.perAppPaused { perAppPauseStarted = Date() }
         resetWholeMac()
+        menuBarIdle.reset(at: Self.uptime, hidIdle: suspension.wholeMacPaused ? nil : HIDIdle.seconds())
+
+        settings.$menuBarRules.dropFirst()
+            .sink { [weak self] rules in
+                self?.menuBarRulesWillChange(to: rules)
+            }
+            .store(in: &cancellables)
 
         sweepTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sweep() }
@@ -133,19 +152,27 @@ final class RunningAppsManager: ObservableObject {
     private static var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     private func track(_ app: NSRunningApplication) {
-        guard !app.isTerminated,
-              QuitPolicy.isTrackable(bundleId: app.bundleIdentifier,
-                                     activationPolicy: app.activationPolicy,
-                                     ownBundleId: Bundle.main.bundleIdentifier) else { return }
+        guard !app.isTerminated, isTrackable(app) else { return }
         settings.migrateLegacyToggleIfNeeded(appName: app.localizedName, bundleId: app.bundleIdentifier)
         let pid = app.processIdentifier
         if tracked[pid]?.app != app {
             tracked[pid] = TrackedApp(app: app, lastActive: Date())
-            if let bundleId = app.bundleIdentifier, relaunching.contains(bundleId) {
+            if let bundleId = app.bundleIdentifier, relaunching.contains(bundleId), menuBarRule(for: app) == nil {
                 waitingForUse[pid] = AppUseGate()
             }
         }
-        windowWatcher.watch(app)
+        if app.activationPolicy == .regular {
+            windowWatcher.watch(app)
+        } else {
+            windowWatcher.unwatch(pid)
+        }
+    }
+
+    private func isTrackable(_ app: NSRunningApplication) -> Bool {
+        QuitPolicy.isTrackable(bundleId: app.bundleIdentifier,
+                               activationPolicy: app.activationPolicy,
+                               ownBundleId: Bundle.main.bundleIdentifier,
+                               manuallyAdded: menuBarRule(for: app) != nil)
     }
 
     private func untrack(_ app: NSRunningApplication) {
@@ -169,8 +196,7 @@ final class RunningAppsManager: ObservableObject {
         for entry in tracked.values {
             let app = entry.app
             if !runningPids.contains(entry.id) || app.isTerminated ||
-                !QuitPolicy.isTrackable(bundleId: app.bundleIdentifier, activationPolicy: app.activationPolicy,
-                                       ownBundleId: Bundle.main.bundleIdentifier) {
+                !isTrackable(app) {
                 untrack(app)
             }
         }
@@ -180,8 +206,10 @@ final class RunningAppsManager: ObservableObject {
 
     private func updateSuspension(_ reason: IdleSuspension.Reason, active: Bool) {
         let wasWholePaused = suspension.wholeMacPaused
-        if settings.idleMode == .wholeMac && !wasWholePaused && active && reason != .locked {
-            _ = sampleWholeMac()
+        if !wasWholePaused && active && reason != .locked {
+            let hidIdle = HIDIdle.seconds()
+            if settings.idleMode == .wholeMac { _ = wholeMac.sample(at: Self.uptime, hidIdle: hidIdle) }
+            if !settings.menuBarRules.isEmpty { _ = menuBarIdle.sample(at: Self.uptime, hidIdle: hidIdle) }
         }
         suspension.set(reason, active: active)
         let now = Date()
@@ -199,8 +227,14 @@ final class RunningAppsManager: ObservableObject {
             }
         }
 
-        if !active && (reason == .locked || (reason == .inactiveSession && wasWholePaused)) { resetWholeMac() }
-        if suspension.wholeMacPaused || wasWholePaused { wholeMac.pause() }
+        if !active && (reason == .locked || (reason == .inactiveSession && wasWholePaused)) {
+            resetWholeMac()
+            menuBarIdle.reset(at: Self.uptime, hidIdle: suspension.wholeMacPaused ? nil : HIDIdle.seconds())
+        }
+        if suspension.wholeMacPaused || wasWholePaused {
+            wholeMac.pause()
+            menuBarIdle.pause()
+        }
         // Apply suspension synchronously, then allow AppKit and the HID clock to settle.
         scheduleSweep()
     }
@@ -232,7 +266,9 @@ final class RunningAppsManager: ObservableObject {
     func updateIdleMode(at now: Date) {
         guard previousMode != settings.idleMode else { return }
         previousMode = settings.idleMode
-        for pid in pending.keys { pending[pid]?.mayRelaunch = false }
+        for pid in pending.keys where pending[pid]?.rule?.timing != .menuBar {
+            pending[pid]?.mayRelaunch = false
+        }
         if settings.idleMode == .perApp {
             perAppModeStarted = perAppPauseStarted ?? now
         } else {
@@ -250,34 +286,40 @@ final class RunningAppsManager: ObservableObject {
         reconcile()
         observeForegroundUse()
         if let frontmost = NSWorkspace.shared.frontmostApplication { touch(frontmost) }
-        windowWatcher.refresh(apps: tracked.values.map(\.app))
+        windowWatcher.refresh(apps: tracked.values.map(\.app).filter { $0.activationPolicy == .regular })
 
         let threshold = TimeInterval(settings.idleMinutes) * 60
         let wholeMode = settings.idleMode == .wholeMac
         idlePaused = wholeMode ? suspension.wholeMacPaused : suspension.perAppPaused
         let wholeElapsed = wholeMode && !idlePaused ? sampleWholeMac() : nil
+        let menuBarElapsed = !settings.menuBarRules.isEmpty && !suspension.wholeMacPaused
+            ? sampleWholeMac(menuBar: true) : nil
         wholeMacDueAt = wholeElapsed.map { now.addingTimeInterval(threshold - $0) }
-        var nextCheck = wholeElapsed.map { threshold - $0 }
+        var nextCheck: TimeInterval?
 
-        if !idlePaused {
-            for entry in tracked.values {
-                let app = entry.app
-                let action = idleAction(for: app)
-                guard app.isFinishedLaunching, pending[entry.id] == nil, action != .off else { continue }
-                if wholeMode {
-                    guard let wholeElapsed, wholeElapsed >= threshold, let key = appKey(app),
-                          !wholeMac.hasHandled(key) else { continue }
-                } else {
-                    guard waitingForUse[entry.id] == nil else { continue }
-                    let remaining = threshold - now.timeIntervalSince(perAppIdleStart(for: entry))
-                    if remaining > 0 {
-                        nextCheck = min(nextCheck ?? remaining, remaining)
-                        continue
-                    }
-                }
-                if action == .restart && restartTarget(for: app) == nil { continue }
-                terminate(app, automaticAction: action)
+        for entry in tracked.values {
+            let app = entry.app
+            let rule = idleRule(for: app)
+            guard app.isFinishedLaunching, pending[entry.id] == nil, rule.action != .off else { continue }
+            let elapsed: TimeInterval
+            switch rule.timing {
+            case .menuBar:
+                guard let menuBarElapsed, let key = appKey(app), !menuBarIdle.hasHandled(key) else { continue }
+                elapsed = menuBarElapsed
+            case .wholeMac:
+                guard let wholeElapsed, let key = appKey(app), !wholeMac.hasHandled(key) else { continue }
+                elapsed = wholeElapsed
+            case .perApp:
+                guard !suspension.perAppPaused, waitingForUse[entry.id] == nil else { continue }
+                elapsed = now.timeIntervalSince(perAppIdleStart(for: entry))
             }
+            let remaining = TimeInterval(rule.minutes) * 60 - elapsed
+            if remaining > 0 {
+                nextCheck = min(nextCheck ?? remaining, remaining)
+                continue
+            }
+            if rule.action == .restart && restartTarget(for: app) == nil { continue }
+            terminate(app, automaticRule: rule)
         }
 
         if !suspension.perAppPaused, let front = NSWorkspace.shared.frontmostApplication,
@@ -291,8 +333,10 @@ final class RunningAppsManager: ObservableObject {
         }
     }
 
-    private func sampleWholeMac() -> TimeInterval? {
-        wholeMac.sample(at: Self.uptime, hidIdle: HIDIdle.seconds())
+    private func sampleWholeMac(menuBar: Bool = false) -> TimeInterval? {
+        let hidIdle = HIDIdle.seconds()
+        if menuBar { return menuBarIdle.sample(at: Self.uptime, hidIdle: hidIdle) }
+        return wholeMac.sample(at: Self.uptime, hidIdle: hidIdle)
     }
 
     func refreshWholeMacCountdown(now: Date) {
@@ -320,12 +364,12 @@ final class RunningAppsManager: ObservableObject {
         return (id, url)
     }
 
-    private func terminate(_ app: NSRunningApplication, automaticAction: IdleAction? = nil) {
+    private func terminate(_ app: NSRunningApplication, automaticRule: IdleRule? = nil) {
         let pid = app.processIdentifier
         guard pending[pid] == nil else { return }
-        let mode = settings.idleMode
-        let target = automaticAction == .restart ? restartTarget(for: app) : nil
-        pending[pid] = PendingTermination(key: appKey(app), manual: automaticAction == nil, mayRelaunch: target != nil)
+        let target = automaticRule?.action == .restart ? restartTarget(for: app) : nil
+        pending[pid] = PendingTermination(key: appKey(app), rule: automaticRule,
+                                          manual: automaticRule == nil, mayRelaunch: target != nil)
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -335,22 +379,24 @@ final class RunningAppsManager: ObservableObject {
             }
             await AppTermination.perform(
                 request: {
-                    if let automaticAction, self.pending[pid]?.manual == false {
-                        guard mode == self.settings.idleMode,
-                              self.idleAction(for: app) == automaticAction else { return false }
-                        let threshold = TimeInterval(self.settings.idleMinutes) * 60
-                        if mode == .wholeMac {
-                            guard !self.suspension.wholeMacPaused,
-                                  let key = self.appKey(app), let idle = self.sampleWholeMac(),
-                                  idle >= threshold, self.wholeMac.claim(key) else { return false }
-                        } else {
+                    if let rule = automaticRule, self.pending[pid]?.manual == false {
+                        guard self.isTrackable(app), self.idleRule(for: app) == rule else { return false }
+                        let threshold = TimeInterval(rule.minutes) * 60
+                        if rule.timing == .perApp {
                             guard !self.suspension.perAppPaused,
                                   let entry = self.tracked[pid], entry.app == app,
                                   self.waitingForUse[pid] == nil,
                                   NSWorkspace.shared.frontmostApplication != app,
                                   Date().timeIntervalSince(self.perAppIdleStart(for: entry)) >= threshold else { return false }
+                        } else {
+                            let menuBar = rule.timing == .menuBar
+                            guard !self.suspension.wholeMacPaused,
+                                  let key = self.appKey(app), let idle = self.sampleWholeMac(menuBar: menuBar),
+                                  idle >= threshold else { return false }
+                            let claimed = menuBar ? self.menuBarIdle.claim(key) : self.wholeMac.claim(key)
+                            guard claimed else { return false }
                         }
-                        self.waitingForUse[pid] = AppUseGate()
+                        if rule.timing != .menuBar { self.waitingForUse[pid] = AppUseGate() }
                     }
                     self.log.debug("Requesting normal termination of PID \(pid)")
                     return app.terminate()
@@ -359,10 +405,9 @@ final class RunningAppsManager: ObservableObject {
                 now: { Self.uptime },
                 wait: { try? await Task.sleep(for: .milliseconds(250)) },
                 restartIfAllowed: {
-                    guard let target, self.pending[pid]?.mayRelaunch == true,
-                          mode == self.settings.idleMode,
-                          !(mode == .wholeMac ? self.suspension.wholeMacPaused : self.suspension.perAppPaused),
-                          self.settings.idleAction(for: target.bundleId) == .restart else { return }
+                    guard let target, let rule = automaticRule, self.pending[pid]?.mayRelaunch == true,
+                          self.idleRule(for: app) == rule,
+                          !(rule.timing == .perApp ? self.suspension.perAppPaused : self.suspension.wholeMacPaused) else { return }
                     self.relaunch(bundleId: target.bundleId, url: target.url)
                 }
             )
@@ -384,7 +429,9 @@ final class RunningAppsManager: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 if let app, !app.isTerminated {
-                    self.waitingForUse[app.processIdentifier] = AppUseGate()
+                    if self.menuBarRule(for: app) == nil {
+                        self.waitingForUse[app.processIdentifier] = AppUseGate()
+                    }
                     self.track(app)
                 }
                 self.relaunching.remove(bundleId)
@@ -416,9 +463,39 @@ final class RunningAppsManager: ObservableObject {
         app.bundleIdentifier ?? app.executableURL?.path
     }
 
+    func menuBarRule(for app: NSRunningApplication) -> MenuBarRule? {
+        app.bundleIdentifier.flatMap { settings.menuBarRules[$0] }
+    }
+
+    private func idleRule(for app: NSRunningApplication) -> IdleRule {
+        if let rule = menuBarRule(for: app) {
+            return IdleRule(timing: .menuBar, action: rule.action, minutes: rule.minutes)
+        }
+        let action = appKey(app).map { settings.idleAction(for: $0) } ?? .off
+        let timing: Timing = settings.idleMode == .perApp ? .perApp : .wholeMac
+        return IdleRule(timing: timing, action: action, minutes: settings.idleMinutes)
+    }
+
+    private func menuBarRulesWillChange(to rules: [String: MenuBarRule]) {
+        let previous = settings.menuBarRules
+        if previous.values.allSatisfy({ $0.action == .off }) && rules.values.contains(where: { $0.action != .off }) {
+            menuBarIdle.reset(at: Self.uptime, hidIdle: suspension.wholeMacPaused ? nil : HIDIdle.seconds())
+        }
+        for pid in pending.keys {
+            if let key = pending[pid]?.key, previous[key] != rules[key] {
+                pending[pid]?.mayRelaunch = false
+            }
+        }
+        for (pid, entry) in tracked {
+            if let key = entry.app.bundleIdentifier, previous[key] != rules[key] {
+                waitingForUse[pid] = nil
+                tracked[pid]?.lastActive = Date()
+            }
+        }
+    }
+
     func idleAction(for app: NSRunningApplication) -> IdleAction {
-        guard let key = appKey(app) else { return .off }
-        return settings.idleAction(for: key)
+        idleRule(for: app).action
     }
 
     func availableActions(for app: NSRunningApplication) -> [IdleAction] {
@@ -428,7 +505,12 @@ final class RunningAppsManager: ObservableObject {
 
     func setIdleAction(_ action: IdleAction, for app: NSRunningApplication) {
         guard let key = appKey(app), availableActions(for: app).contains(action),
-              settings.idleAction(for: key) != action else { return }
+              idleAction(for: app) != action else { return }
+        if var rule = menuBarRule(for: app) {
+            rule.action = action
+            settings.setMenuBarRule(rule, for: key)
+            return
+        }
         settings.setIdleAction(action, for: key)
         if action != .restart {
             // Cancel a queued relaunch even if the policy is changed back before termination finishes.

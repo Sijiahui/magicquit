@@ -18,7 +18,8 @@ struct AppRowView: View {
     var body: some View {
         let appName = entry.app.localizedName ?? String(localized: "Unknown")
         let enabled = action.wrappedValue != .off
-        let perApp = settings.idleMode == .perApp
+        let menuBarRule = manager.menuBarRule(for: entry.app)
+        let perApp = menuBarRule == nil && settings.idleMode == .perApp
         let waiting = manager.waitingForUse[entry.id] != nil
         let remaining = manager.remaining(for: entry, now: now)
         let closingSoon = perApp && enabled && !waiting && !manager.idlePaused &&
@@ -37,6 +38,12 @@ struct AppRowView: View {
                 .foregroundStyle(enabled ? Color.primary : Color.secondary)
 
             Spacer(minLength: 8)
+
+            if let rule = menuBarRule, enabled {
+                Text("Mac idle: \(IdleDuration.label(minutes: rule.minutes))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             if perApp && enabled {
                 Text(waiting ? String(localized: "Waiting for use") : IdleDuration.shortRemaining(seconds: remaining))

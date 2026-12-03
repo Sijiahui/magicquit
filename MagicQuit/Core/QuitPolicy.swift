@@ -14,10 +14,15 @@ enum QuitPolicy {
         "com.apple.Siri",
     ]
 
-    static func isTrackable(bundleId: String?, activationPolicy: NSApplication.ActivationPolicy, ownBundleId: String?) -> Bool {
-        guard activationPolicy == .regular else { return false }
-        guard let bundleId else { return true }
-        return bundleId != ownBundleId && !systemExcluded.contains(bundleId)
+    static func canAddMenuBarApp(bundleId: String, ownBundleId: String?) -> Bool {
+        !bundleId.isEmpty && bundleId != ownBundleId && !systemExcluded.contains(bundleId)
+    }
+
+    static func isTrackable(bundleId: String?, activationPolicy: NSApplication.ActivationPolicy,
+                            ownBundleId: String?, manuallyAdded: Bool = false) -> Bool {
+        guard let bundleId else { return activationPolicy == .regular }
+        guard canAddMenuBarApp(bundleId: bundleId, ownBundleId: ownBundleId) else { return false }
+        return activationPolicy == .regular || (activationPolicy == .accessory && manuallyAdded)
     }
 
     static func remainingSeconds(lastActive: Date, now: Date, idleMinutes: Int) -> Int {

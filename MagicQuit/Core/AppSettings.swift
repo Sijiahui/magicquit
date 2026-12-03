@@ -13,16 +13,23 @@ enum IdleMode: String, CaseIterable {
     }
 }
 
-enum IdleAction: String, CaseIterable {
+enum IdleAction: String, CaseIterable, Codable {
     case off = "Off"
     case quit = "Quit"
     case restart = "Restart"
+}
+
+struct MenuBarRule: Codable, Equatable {
+    var action: IdleAction = .off
+    var minutes: Int = 180
+    var path: String?
 }
 
 /// Single source of truth for user settings, persisted to UserDefaults.
 @MainActor
 final class AppSettings: ObservableObject {
     private enum Keys {
+        static let menuBarRules = "menuBarRules"
         static let idleMode = "idleMode"
         static let idleRestart = "idleRestartApps"
         static let idleMinutes = "idleMinutes"
@@ -57,6 +64,16 @@ final class AppSettings: ObservableObject {
 
     @Published var quitOnLastWindowClosed: Bool {
         didSet { defaults.set(quitOnLastWindowClosed, forKey: Keys.quitOnLastWindowClosed) }
+    }
+
+    @Published private(set) var menuBarRules: [String: MenuBarRule] = [:] {
+        didSet { defaults.set(try? JSONEncoder().encode(menuBarRules), forKey: Keys.menuBarRules) }
+    }
+
+    func setMenuBarRule(_ rule: MenuBarRule?, for bundleId: String) {
+        guard menuBarRules[bundleId] != rule,
+              rule.map({ IdleDuration.stepsInMinutes.contains($0.minutes) }) ?? true else { return }
+        menuBarRules[bundleId] = rule
     }
 
     /// Bundle identifiers excluded from idle quitting (menu action picker).
@@ -110,6 +127,11 @@ final class AppSettings: ObservableObject {
         idleMode = defaults.string(forKey: Keys.idleMode).flatMap(IdleMode.init(rawValue:)) ?? .perApp
         showQuitButton = defaults.bool(forKey: Keys.showQuitButton)
         quitOnLastWindowClosed = defaults.bool(forKey: Keys.quitOnLastWindowClosed)
+        if let data = defaults.data(forKey: Keys.menuBarRules),
+           let rules = try? JSONDecoder().decode([String: MenuBarRule].self, from: data) {
+            menuBarRules = rules.filter { IdleDuration.stepsInMinutes.contains($0.value.minutes) }
+        }
+
         let excluded = Set(defaults.stringArray(forKey: Keys.idleQuitExcluded) ?? [])
         idleQuitExcluded = excluded
 

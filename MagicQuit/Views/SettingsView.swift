@@ -21,6 +21,8 @@ struct SettingsView: View {
                     switch selectedPage {
                     case .general:
                         generalSettings
+                    case .menuBar:
+                        menuBarSettings
                     case .windows:
                         windowSettings
                     }
@@ -116,6 +118,89 @@ struct SettingsView: View {
         }
     }
 
+    private var menuBarSettings: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            SettingsHeader(
+                title: "Menu Bar Apps",
+                subtitle: "Manually add apps that stay in the menu bar. Each rule uses the time since your last Mac input."
+            )
+            HStack {
+                Spacer()
+                Button {
+                    for url in selectApplications() {
+                        guard let id = Bundle(url: url)?.bundleIdentifier,
+                              QuitPolicy.canAddMenuBarApp(bundleId: id, ownBundleId: Bundle.main.bundleIdentifier),
+                              settings.menuBarRules[id] == nil else { continue }
+                        settings.setMenuBarRule(MenuBarRule(path: url.path), for: id)
+                    }
+                } label: {
+                    Label("Add App", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+            }
+            if settings.menuBarRules.isEmpty {
+                Text("No menu bar apps added")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(settings.menuBarRules.keys.sorted {
+                displayName(for: $0).localizedStandardCompare(displayName(for: $1)) == .orderedAscending
+            }, id: \.self) { id in
+                if let rule = settings.menuBarRules[id] {
+                    SettingsCard {
+                        HStack(spacing: 10) {
+                            Image(nsImage: icon(for: id))
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 24, height: 24)
+                            Text(displayName(for: id))
+                                .lineLimit(1)
+                                .help(displayName(for: id))
+                            Spacer()
+                            Picker("Idle action for \(displayName(for: id))", selection: Binding(
+                                get: { settings.menuBarRules[id]?.action ?? rule.action },
+                                set: { action in
+                                    guard var rule = settings.menuBarRules[id] else { return }
+                                    rule.action = action
+                                    settings.setMenuBarRule(rule, for: id)
+                                }
+                            )) {
+                                ForEach(IdleAction.allCases, id: \.self) { action in
+                                    Text(LocalizedStringKey(action.rawValue)).tag(action)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 92)
+                            Picker("Whole Mac idle duration", selection: Binding(
+                                get: { settings.menuBarRules[id]?.minutes ?? rule.minutes },
+                                set: { minutes in
+                                    guard var rule = settings.menuBarRules[id] else { return }
+                                    rule.minutes = minutes
+                                    settings.setMenuBarRule(rule, for: id)
+                                }
+                            )) {
+                                ForEach(IdleDuration.stepsInMinutes, id: \.self) { minutes in
+                                    Text(IdleDuration.label(minutes: minutes)).tag(minutes)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 100)
+
+                            Button {
+                                settings.setMenuBarRule(nil, for: id)
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Remove \(displayName(for: id))")
+                            .accessibilityLabel("Remove \(displayName(for: id))")
+                        }
+                        .padding(12)
+                    }
+                }
+            }
+        }
+    }
+
     private var windowSettings: some View {
         VStack(alignment: .leading, spacing: 24) {
             SettingsHeader(
@@ -197,30 +282,38 @@ struct SettingsView: View {
         return "\(version) (\(build))"
     }
 
-    private func displayName(for bundleId: String) -> String {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) else {
-            return bundleId
+    private func applicationURL(for bundleId: String) -> URL? {
+        if let path = settings.menuBarRules[bundleId]?.path {
+            let url = URL(fileURLWithPath: path)
+            if Bundle(url: url)?.bundleIdentifier == bundleId { return url }
         }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId)
+    }
+
+    private func displayName(for bundleId: String) -> String {
+        guard let url = applicationURL(for: bundleId) else { return bundleId }
         return FileManager.default.displayName(atPath: url.path)
     }
 
     private func icon(for bundleId: String) -> NSImage {
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+        if let url = applicationURL(for: bundleId) {
             return NSWorkspace.shared.icon(forFile: url.path)
         }
         return NSWorkspace.shared.icon(for: .applicationBundle)
     }
 
-    private func addExcludedApp() {
+    private func selectApplications() -> [URL] {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        guard panel.runModal() == .OK else { return }
+        return panel.runModal() == .OK ? panel.urls : []
+    }
 
-        for url in panel.urls {
+    private func addExcludedApp() {
+        for url in selectApplications() {
             if let bundleId = Bundle(url: url)?.bundleIdentifier {
                 settings.windowQuitExcluded.insert(bundleId)
             }
@@ -242,6 +335,7 @@ struct SettingsView: View {
 
 private enum SettingsPage: String, CaseIterable, Identifiable {
     case general
+    case menuBar
     case windows
 
     var id: Self { self }
@@ -249,6 +343,7 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .general: String(localized: "General")
+        case .menuBar: String(localized: "Menu Bar Apps")
         case .windows: String(localized: "Window Quitting")
         }
     }
@@ -256,6 +351,7 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .general: "gearshape"
+        case .menuBar: "menubar.rectangle"
         case .windows: "macwindow"
         }
     }

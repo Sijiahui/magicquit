@@ -60,6 +60,20 @@ final class QuitPolicyTests: XCTestCase {
         XCTAssertFalse(QuitPolicy.isTrackable(bundleId: "com.apple.Safari", activationPolicy: .prohibited, ownBundleId: "com.MagicQuit"))
     }
 
+    func testOnlyExplicitlyAddedAccessoryAppsBecomeTrackable() {
+        let own = "com.MagicQuit"
+        XCTAssertTrue(QuitPolicy.isTrackable(bundleId: "test.menu", activationPolicy: .accessory,
+                                             ownBundleId: own, manuallyAdded: true))
+        XCTAssertFalse(QuitPolicy.isTrackable(bundleId: "test.menu", activationPolicy: .prohibited,
+                                              ownBundleId: own, manuallyAdded: true))
+        XCTAssertFalse(QuitPolicy.isTrackable(bundleId: nil, activationPolicy: .accessory,
+                                              ownBundleId: own, manuallyAdded: true))
+        XCTAssertFalse(QuitPolicy.isTrackable(bundleId: own, activationPolicy: .accessory,
+                                              ownBundleId: own, manuallyAdded: true))
+        XCTAssertFalse(QuitPolicy.isTrackable(bundleId: "com.apple.dock", activationPolicy: .accessory,
+                                              ownBundleId: own, manuallyAdded: true))
+    }
+
     func testOwnAppIsNotTracked() {
         XCTAssertFalse(QuitPolicy.isTrackable(bundleId: "com.MagicQuit", activationPolicy: .regular, ownBundleId: "com.MagicQuit"))
     }
@@ -108,6 +122,25 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertFalse(settings.quitOnLastWindowClosed)
         XCTAssertTrue(settings.idleQuitExcluded.isEmpty)
         XCTAssertEqual(settings.windowQuitExcluded, AppSettings.defaultWindowQuitExcluded)
+    }
+
+    func testMenuBarRulesPersistIndependentlyOfExistingIdleSettings() {
+        let settings = AppSettings(defaults: defaults)
+        let pixPin = "com.depthpicture.PixPin"
+        XCTAssertTrue(settings.menuBarRules.isEmpty)
+        settings.idleMode = .perApp
+        settings.idleMinutes = 60
+        settings.setIdleAction(.off, for: pixPin)
+        settings.setMenuBarRule(MenuBarRule(action: .restart, minutes: 180, path: "/Applications/PixPin.app"), for: pixPin)
+
+        let reloaded = AppSettings(defaults: defaults)
+        XCTAssertEqual(reloaded.menuBarRules[pixPin], MenuBarRule(action: .restart, minutes: 180, path: "/Applications/PixPin.app"))
+        XCTAssertEqual(reloaded.idleMode, .perApp)
+        XCTAssertEqual(reloaded.idleMinutes, 60)
+        XCTAssertEqual(reloaded.idleAction(for: pixPin), .off)
+
+        reloaded.setMenuBarRule(nil, for: pixPin)
+        XCTAssertNil(AppSettings(defaults: defaults).menuBarRules[pixPin])
     }
 
     func testLegacyHoursMigration() {
